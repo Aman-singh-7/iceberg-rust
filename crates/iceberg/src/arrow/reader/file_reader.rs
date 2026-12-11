@@ -116,22 +116,31 @@ impl AsyncFileReader for ArrowFileReader {
 
         let metadata_options = options.map(|opts| opts.metadata_options().clone());
 
+        // Load the page index only when asked for. A page-index policy in the caller's
+        // `ArrowReaderOptions` wins, as in parquet's `ParquetObjectReader`; otherwise
+        // `preload_page_index` decides, reading the index if present (`Optional`) so files
+        // without one still open.
+        let (column_index_policy, offset_index_policy) = match options {
+            Some(opts)
+                if opts.column_index_policy() != PageIndexPolicy::Skip
+                    || opts.offset_index_policy() != PageIndexPolicy::Skip =>
+            {
+                (opts.column_index_policy(), opts.offset_index_policy())
+            }
+            _ if self.parquet_read_options.preload_page_index() => {
+                (PageIndexPolicy::Optional, PageIndexPolicy::Optional)
+            }
+            _ => (PageIndexPolicy::Skip, PageIndexPolicy::Skip),
+        };
+
         async move {
+            let size = self.meta.size;
             let reader = ParquetMetaDataReader::new()
-                .with_prefetch_hint(self.parquet_read_options.metadata_size_hint())
-                // Set the page policy first because it updates both column and offset policies.
-                .with_page_index_policy(PageIndexPolicy::from(
-                    self.parquet_read_options.preload_page_index(),
-                ))
-                .with_column_index_policy(PageIndexPolicy::from(
-                    self.parquet_read_options.preload_column_index(),
-                ))
-                .with_offset_index_policy(PageIndexPolicy::from(
-                    self.parquet_read_options.preload_offset_index(),
-                ))
+                .with_prefetch_hint(Some(self.parquet_read_options.metadata_prefetch_size(size)))
+                .with_column_index_policy(column_index_policy)
+                .with_offset_index_policy(offset_index_policy)
                 .with_metadata_options(metadata_options)
                 .with_decryption_properties(decryption_properties);
-            let size = self.meta.size;
             let meta = reader.load_and_finish(self, size).await?;
 
             Ok(Arc::new(meta))
@@ -179,8 +188,16 @@ fn merge_ranges(ranges: &[Range<u64>], coalesce: u64) -> Vec<Range<u64>> {
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
+    use std::sync::{Arc, Mutex};
 
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ArrowReaderOptions;
     use parquet::arrow::async_reader::AsyncFileReader;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     use super::{ArrowFileReader, ParquetReadOptions, merge_ranges};
     use crate::io::{FileMetadata, FileRead};
@@ -370,5 +387,146 @@ mod tests {
         assert_eq!(result[0], expected_0);
         assert_eq!(result[1], expected_1);
         assert_eq!(result[2], expected_2);
+    }
+
+    /// In-memory FileRead that records every requested range.
+    struct RecordingFileRead {
+        data: Bytes,
+        reads: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl FileRead for RecordingFileRead {
+        async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+            self.reads.lock().unwrap().push(range.clone());
+            Ok(self.data.slice(range.start as usize..range.end as usize))
+        }
+    }
+
+    /// Writes a single-column Parquet file with `num_rows` distinct Int64 values.
+    fn write_parquet_file(num_rows: i64, props: Option<WriterProperties>) -> Bytes {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(
+            Int64Array::from_iter_values(0..num_rows),
+        )])
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, props).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    /// Loads the file's metadata through `ArrowFileReader`, returning it and the ranges read.
+    async fn load_metadata(
+        data: Bytes,
+        options: ParquetReadOptions,
+        arrow_options: Option<&ArrowReaderOptions>,
+    ) -> (Arc<ParquetMetaData>, Vec<Range<u64>>) {
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let file = RecordingFileRead {
+            data: data.clone(),
+            reads: Arc::clone(&reads),
+        };
+        let mut reader = ArrowFileReader::new(
+            FileMetadata {
+                size: data.len() as u64,
+            },
+            Box::new(file),
+        )
+        .with_parquet_read_options(options);
+
+        let metadata = reader.get_metadata(arrow_options).await.unwrap();
+        let reads = reads.lock().unwrap().clone();
+        (metadata, reads)
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_prefetches_by_file_size() {
+        let data = write_parquet_file(20_000, None);
+        let len = data.len() as u64;
+        assert!(len > 64 * 1024, "test file must exceed the 64 KiB floor");
+
+        // A file under ~65 MB gets the 64 KiB floor, which holds this small footer, so the
+        // metadata is read in one request.
+        let (_, reads) = load_metadata(data, ParquetReadOptions::builder().build(), None).await;
+        assert_eq!(reads, vec![len - 64 * 1024..len]);
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_fixed_hint_overrides_file_size() {
+        let data = write_parquet_file(20_000, None);
+        let len = data.len() as u64;
+
+        // A fixed hint larger than the file reads the whole file.
+        let options = ParquetReadOptions::builder()
+            .with_metadata_size_hint(Some(len as usize + 1))
+            .build();
+        let (_, reads) = load_metadata(data, options, None).await;
+        assert_eq!(reads, vec![0..len]);
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_skips_page_index_by_default() {
+        let data = write_parquet_file(20_000, None);
+
+        let (metadata, _) = load_metadata(data, ParquetReadOptions::builder().build(), None).await;
+        assert!(metadata.column_index().is_none());
+        assert!(metadata.offset_index().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_loads_page_index_when_requested() {
+        let data = write_parquet_file(20_000, None);
+
+        let options = ParquetReadOptions::builder()
+            .with_preload_page_index(true)
+            .build();
+        let (metadata, reads) = load_metadata(data, options, None).await;
+        assert!(metadata.column_index().is_some());
+        assert!(metadata.offset_index().is_some());
+        // The page index sits just before the footer, inside the first read.
+        assert_eq!(reads.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_page_index_requested_but_absent() {
+        // No page statistics and no offset index: the file has no page index at all.
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_offset_index_disabled(true)
+            .build();
+        let data = write_parquet_file(1_000, Some(props));
+
+        let options = ParquetReadOptions::builder()
+            .with_preload_page_index(true)
+            .build();
+        let (metadata, _) = load_metadata(data, options, None).await;
+        assert!(
+            metadata
+                .row_group(0)
+                .column(0)
+                .offset_index_offset()
+                .is_none(),
+            "test file must not have an offset index"
+        );
+        assert!(metadata.offset_index().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_caller_page_index_policy_wins() {
+        let data = write_parquet_file(20_000, None);
+
+        // `preload_page_index` is off, but the caller's reader options ask for it.
+        let arrow_options =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let (metadata, _) = load_metadata(
+            data,
+            ParquetReadOptions::builder().build(),
+            Some(&arrow_options),
+        )
+        .await;
+        assert!(metadata.column_index().is_some());
+        assert!(metadata.offset_index().is_some());
     }
 }

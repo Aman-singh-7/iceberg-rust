@@ -30,9 +30,21 @@ const DEFAULT_RANGE_COALESCE_BYTES: u64 = 1024 * 1024;
 /// Matches object_store's `OBJECT_STORE_COALESCE_PARALLEL`.
 const DEFAULT_RANGE_FETCH_CONCURRENCY: usize = 10;
 
-/// Default number of bytes to prefetch when parsing Parquet footer metadata.
-/// Matches DataFusion's default `ParquetOptions::metadata_size_hint`.
-const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
+/// When no fixed metadata size hint is set, the bytes prefetched from the end of a
+/// Parquet file to read its footer scale with the file size: an estimated
+/// 1/`METADATA_PREFETCH_FILE_SIZE_RATIO` of the file, clamped to
+/// [`MIN_METADATA_PREFETCH_SIZE`, `MAX_METADATA_PREFETCH_SIZE`] and rounded up to a
+/// power of two. Based on DuckDB's Parquet reader (`LoadMetadata` in
+/// `extension/parquet/parquet_reader.cpp`), with a higher lower bound.
+const METADATA_PREFETCH_FILE_SIZE_RATIO: u64 = 1000;
+/// Lower bound of the file-size-based footer prefetch. See `METADATA_PREFETCH_FILE_SIZE_RATIO`.
+///
+/// DuckDB uses 16 KiB. That misses the footer of moderately wide tables (a 200-column file
+/// has a footer of roughly 40 KiB), costing a second request, so this uses 64 KiB.
+const MIN_METADATA_PREFETCH_SIZE: u64 = 64 * 1024;
+/// Upper bound of the file-size-based footer prefetch. See `METADATA_PREFETCH_FILE_SIZE_RATIO`.
+/// Must be a power of two so rounding up never exceeds it.
+const MAX_METADATA_PREFETCH_SIZE: u64 = 256 * 1024;
 
 mod file_reader;
 mod options;
@@ -98,9 +110,13 @@ impl ArrowReaderBuilder {
         self
     }
 
-    /// Provide a hint as to the number of bytes to prefetch for parsing the Parquet metadata
+    /// Sets a fixed number of bytes to prefetch from the end of each Parquet file when
+    /// parsing its metadata (footer).
     ///
-    /// This hint can help reduce the number of fetch requests. For more details see the
+    /// By default the prefetch size scales with the file size: about 1/1000th of the file,
+    /// between 64 KiB and 256 KiB, rounded up to a power of two. Setting a fixed hint
+    /// overrides that. A hint at least as large as the footer reads it in a single request;
+    /// a smaller one needs a second request. For more details see the
     /// [ParquetMetaDataReader documentation](https://docs.rs/parquet/latest/parquet/file/metadata/struct.ParquetMetaDataReader.html#method.with_prefetch_hint).
     pub fn with_metadata_size_hint(mut self, metadata_size_hint: usize) -> Self {
         self.parquet_read_options.metadata_size_hint = Some(metadata_size_hint);
